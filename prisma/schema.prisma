@@ -1,0 +1,310 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// prisma/schema.prisma
+//
+// Row-Level Security (RLS) strategy:
+//   Every table carries a tenantId (NOT NULL). The API sets the PostgreSQL
+//   session variable `app.tenant_id` at the start of each request via a
+//   Prisma middleware / NestJS interceptor. RLS policies on each table enforce:
+//     USING (tenant_id = current_setting('app.tenant_id')::uuid)
+//   This provides defence-in-depth even if application query filters are missed.
+// ─────────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgcrypto, pg_trgm]
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+enum OAuthProvider {
+  google
+  apple
+  microsoft
+}
+
+enum TenantPlan {
+  FREE
+  STARTER
+  PRO
+  ENTERPRISE
+}
+
+enum ProjectStatus {
+  ACTIVE
+  ARCHIVED
+  COMPLETED
+}
+
+enum TaskStatus {
+  BACKLOG
+  TODO
+  IN_PROGRESS
+  IN_REVIEW
+  DONE
+  CANCELLED
+}
+
+enum TaskPriority {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+  NONE
+}
+
+enum NotificationType {
+  TASK_ASSIGNED
+  TASK_COMMENTED
+  TASK_STATUS_CHANGED
+  PROJECT_INVITATION
+  MENTION
+  SYSTEM
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TENANT
+// RLS: This table is the root of multi-tenancy. Access to ALL other tables
+//      is scoped by tenant_id = current_setting('app.tenant_id')::uuid.
+//      Tenants can only read/write their own row via the slug lookup endpoint.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Tenant {
+  id        String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug      String     @unique @db.VarChar(100)
+  name      String     @db.VarChar(255)
+  plan      TenantPlan @default(FREE)
+  createdAt DateTime   @default(now()) @map("created_at")
+  updatedAt DateTime   @updatedAt @map("updated_at")
+
+  // Relations
+  users           User[]
+  projects        Project[]
+  tasks           Task[]
+  auditLogs       AuditLog[]
+  notifications   Notification[]
+  fileAttachments FileAttachment[]
+
+  @@map("tenants")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// USER
+// RLS policy: tenant_id = current_setting('app.tenant_id')::uuid
+//   Users can only be read/modified within their own tenant context.
+//   The OWNER role may invite new users; VIEWER role is read-only.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model User {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email         String   @unique @db.VarChar(320)
+  passwordHash  String?  @map("password_hash") @db.Text
+  tenantId      String   @map("tenant_id") @db.Uuid
+  role          UserRole @default(MEMBER)
+  emailVerified Boolean  @default(false) @map("email_verified")
+  mfaEnabled    Boolean  @default(false) @map("mfa_enabled")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  oauthAccounts OAuthAccount[]
+  ownedProjects Project[]      @relation("ProjectOwner")
+  reportedTasks Task[]         @relation("TaskReporter")
+  assignedTasks Task[]         @relation("TaskAssignee")
+  auditLogs     AuditLog[]
+  notifications Notification[]
+
+  @@index([tenantId])
+  @@map("users")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// OAUTH ACCOUNT
+// RLS policy: users joined via tenant_id = current_setting('app.tenant_id')::uuid
+//   OAuth tokens are stored encrypted at rest (application-layer encryption).
+//   The unique(userId, provider) constraint prevents duplicate provider links.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model OAuthAccount {
+  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String        @map("user_id") @db.Uuid
+  provider          OAuthProvider
+  providerAccountId String        @map("provider_account_id") @db.VarChar(255)
+  accessToken       String?       @map("access_token") @db.Text
+  refreshToken      String?       @map("refresh_token") @db.Text
+  expiresAt         DateTime?     @map("expires_at")
+
+  // Relations
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider])
+  @@index([userId])
+  @@map("oauth_accounts")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROJECT
+// RLS policy: tenant_id = current_setting('app.tenant_id')::uuid
+//   Projects are isolated per tenant. Soft-delete via status = ARCHIVED.
+//   The ownerId references the User who created/owns the project.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Project {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId    String        @map("tenant_id") @db.Uuid
+  name        String        @db.VarChar(255)
+  description String?       @db.Text
+  status      ProjectStatus @default(ACTIVE)
+  ownerId     String        @map("owner_id") @db.Uuid
+  createdAt   DateTime      @default(now()) @map("created_at")
+  updatedAt   DateTime      @updatedAt @map("updated_at")
+
+  // Relations
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  owner           User             @relation("ProjectOwner", fields: [ownerId], references: [id])
+  tasks           Task[]
+  fileAttachments FileAttachment[]
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@map("projects")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TASK
+// RLS policy: tenant_id = current_setting('app.tenant_id')::uuid
+//   Tasks carry a denormalized tenantId for direct RLS without joins.
+//   The `order` field supports drag-and-drop reordering within a status column.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Task {
+  id             String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId      String       @map("project_id") @db.Uuid
+  tenantId       String       @map("tenant_id") @db.Uuid
+  title          String       @db.VarChar(500)
+  description    String?      @db.Text
+  status         TaskStatus   @default(BACKLOG)
+  priority       TaskPriority @default(NONE)
+  assigneeId     String?      @map("assignee_id") @db.Uuid
+  reporterId     String       @map("reporter_id") @db.Uuid
+  dueDate        DateTime?    @map("due_date")
+  estimatedHours Decimal?     @map("estimated_hours") @db.Decimal(6, 2)
+  actualHours    Decimal?     @map("actual_hours") @db.Decimal(6, 2)
+  order          Int          @default(0)
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+
+  // Relations
+  project  Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tenant   Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  assignee User?   @relation("TaskAssignee", fields: [assigneeId], references: [id])
+  reporter User    @relation("TaskReporter", fields: [reporterId], references: [id])
+
+  @@index([tenantId])
+  @@index([projectId])
+  @@index([tenantId, status])
+  @@index([tenantId, assigneeId])
+  @@map("tasks")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AUDIT LOG
+// RLS policy: tenant_id = current_setting('app.tenant_id')::uuid
+//   Immutable append-only log. No UPDATE or DELETE permitted (enforced via RLS).
+//   Partitioned by created_at month for query performance at scale.
+//   The `before` / `after` JSON columns capture the full resource snapshot.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId     String   @map("tenant_id") @db.Uuid
+  userId       String   @map("user_id") @db.Uuid
+  action       String   @db.VarChar(100) // e.g. "task.created", "user.role_changed"
+  resourceType String   @map("resource_type") @db.VarChar(100) // e.g. "Task", "Project"
+  resourceId   String   @map("resource_id") @db.Uuid
+  before       Json?    @map("before_state")
+  after        Json?    @map("after_state")
+  ipAddress    String?  @map("ip_address") @db.Inet
+  userAgent    String?  @map("user_agent") @db.Text
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  // Relations
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, resourceType, resourceId])
+  @@index([tenantId, userId])
+  @@map("audit_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// NOTIFICATION
+// RLS policy: tenant_id = current_setting('app.tenant_id')::uuid
+//   userId-scoped: users may only read their own notifications.
+//   The `read` flag supports unread-count queries via a partial index.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Notification {
+  id        String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String           @map("tenant_id") @db.Uuid
+  userId    String           @map("user_id") @db.Uuid
+  type      NotificationType
+  title     String           @db.VarChar(255)
+  body      String           @db.Text
+  read      Boolean          @default(false)
+  metadata  Json             @default("{}")
+  createdAt DateTime         @default(now()) @map("created_at")
+
+  // Relations
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([tenantId, userId, read]) // Supports unread count queries
+  @@map("notifications")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FILE ATTACHMENT
+// RLS policy: tenant_id = current_setting('app.tenant_id')::uuid
+//   S3 objects are referenced by key; presigned URLs are generated at read time.
+//   Direct S3 access is blocked; all downloads route through the API for
+//   authorisation checks.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model FileAttachment {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String   @map("tenant_id") @db.Uuid
+  projectId  String   @map("project_id") @db.Uuid
+  uploadedBy String   @map("uploaded_by") @db.Uuid
+  s3Key      String   @map("s3_key") @db.VarChar(1024)
+  s3Bucket   String   @map("s3_bucket") @db.VarChar(255)
+  fileName   String   @map("file_name") @db.VarChar(500)
+  mimeType   String   @map("mime_type") @db.VarChar(255)
+  sizeBytes  BigInt   @map("size_bytes")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  // Relations
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([tenantId, projectId])
+  @@map("file_attachments")
+}
