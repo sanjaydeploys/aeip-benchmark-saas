@@ -1,0 +1,187 @@
+name: CD — Staging
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "Force deploy even without code changes"
+        required: false
+        default: "false"
+
+concurrency:
+  group: cd-staging
+  cancel-in-progress: false   # never cancel an in-flight staging deploy
+
+env:
+  NODE_VERSION: "20"
+  REGISTRY: ghcr.io
+  IMAGE_OWNER: ${{ github.repository_owner }}
+  API_IMAGE: ghcr.io/${{ github.repository_owner }}/aeip-api
+  WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/aeip-web
+
+jobs:
+  # ─────────────────────────────────────────────────────────────
+  # 1. Build & push Docker images to GHCR
+  # ─────────────────────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push Images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write        # for OIDC provenance attestation
+
+    outputs:
+      api_digest: ${{ steps.meta-api.outputs.digest }}
+      web_digest: ${{ steps.meta-web.outputs.digest }}
+      sha_short:  ${{ steps.sha.outputs.short }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Short SHA
+        id: sha
+        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (multi-arch)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── API image ──────────────────────────────────────────
+      - name: Docker meta — API
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.API_IMAGE }}
+          tags: |
+            type=sha,prefix=,format=short
+            type=raw,value=staging
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build & push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: apps/api
+          file: apps/api/Dockerfile
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+          provenance: true
+          sbom: true
+
+      # ── Web image ──────────────────────────────────────────
+      - name: Docker meta — Web
+        id: meta-web
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.WEB_IMAGE }}
+          tags: |
+            type=sha,prefix=,format=short
+            type=raw,value=staging
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build & push Web image
+        uses: docker/build-push-action@v5
+        with:
+          context: apps/web
+          file: apps/web/Dockerfile
+          push: true
+          tags: ${{ steps.meta-web.outputs.tags }}
+          labels: ${{ steps.meta-web.outputs.labels }}
+          build-args: |
+            NEXT_PUBLIC_API_URL=${{ vars.STAGING_API_URL }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+          provenance: true
+          sbom: true
+
+  # ─────────────────────────────────────────────────────────────
+  # 2. Run database migrations against staging
+  # ─────────────────────────────────────────────────────────────
+  migrate-staging:
+    name: DB Migrations — Staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: build-and-push
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline
+
+      - name: Prisma deploy migrations
+        run: npx prisma migrate deploy
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+
+  # ─────────────────────────────────────────────────────────────
+  # 3. Deploy to staging environment
+  # ─────────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [build-and-push, migrate-staging]
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy API to staging
+        # Replace this step with your platform's deploy mechanism:
+        # e.g. kubectl set image, Fly.io deploy, Railway deploy, etc.
+        run: |
+          echo "Deploying API image: ${{ env.API_IMAGE }}:${{ needs.build-and-push.outputs.sha_short }}"
+          echo "Deploying Web image: ${{ env.WEB_IMAGE }}:${{ needs.build-and-push.outputs.sha_short }}"
+          # TODO: system_architect agent to wire in the platform-specific deploy command.
+          # Example: fly deploy --image ${{ env.API_IMAGE }}:${{ needs.build-and-push.outputs.sha_short }}
+        env:
+          DEPLOY_TOKEN: ${{ secrets.STAGING_DEPLOY_TOKEN }}
+
+      - name: Smoke test — health check
+        run: |
+          sleep 15
+          curl --fail --retry 5 --retry-delay 5 \
+            "${{ vars.STAGING_API_URL }}/api/v1/health" \
+            -H "Accept: application/json" || exit 1
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "✅ Staging deployment complete"
+          echo "SHA: ${{ needs.build-and-push.outputs.sha_short }}"
+          echo "URL: ${{ vars.STAGING_URL }}"
+
+      - name: Notify deployment failure
+        if: failure()
+        run: |
+          echo "❌ Staging deployment FAILED"
+          echo "SHA: ${{ needs.build-and-push.outputs.sha_short }}"
+          exit 1
