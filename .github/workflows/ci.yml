@@ -1,0 +1,213 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'chore/**', 'agent/**', 'docs/**', 'test/**', 'refactor/**']
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+  TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────
+  # JOB 1: Lint
+  # ─────────────────────────────────────────────────────────────────
+  lint:
+    name: Lint (ESLint --max-warnings 0)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint -- --max-warnings 0
+
+  # ─────────────────────────────────────────────────────────────────
+  # JOB 2: Type-check
+  # ─────────────────────────────────────────────────────────────────
+  typecheck:
+    name: TypeScript (tsc --noEmit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check all packages
+        run: npm run typecheck
+
+  # ─────────────────────────────────────────────────────────────────
+  # JOB 3: Test with coverage
+  # ─────────────────────────────────────────────────────────────────
+  test:
+    name: Test (Vitest + coverage thresholds)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests with coverage
+        run: npm run test:coverage
+        env:
+          NODE_ENV: test
+
+      - name: Upload coverage reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-reports
+          path: |
+            apps/api/coverage/
+            apps/web/coverage/
+          retention-days: 7
+
+      - name: Coverage summary comment
+        uses: davelosert/vitest-coverage-report-action@v2
+        if: github.event_name == 'pull_request'
+        with:
+          json-summary-compare-path: apps/api/coverage/coverage-summary.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  # ─────────────────────────────────────────────────────────────────
+  # JOB 4: Security audit
+  # ─────────────────────────────────────────────────────────────────
+  security:
+    name: Security (npm audit + semgrep OWASP)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: npm audit (high severity)
+        run: npm audit --audit-level high --workspaces
+
+      - name: Semgrep OWASP Top 10
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: p/owasp-top-ten
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+
+  # ─────────────────────────────────────────────────────────────────
+  # JOB 5: Build
+  # ─────────────────────────────────────────────────────────────────
+  build:
+    name: Build (all workspaces)
+    runs-on: ubuntu-latest
+    needs: [lint, typecheck, test, security]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all packages
+        run: npm run build
+        env:
+          NODE_ENV: production
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-artifacts
+          path: |
+            apps/api/dist/
+            apps/web/.next/
+          retention-days: 1
+
+  # ─────────────────────────────────────────────────────────────────
+  # JOB 6: PR summary comment
+  # ─────────────────────────────────────────────────────────────────
+  pr-summary:
+    name: Post PR summary
+    runs-on: ubuntu-latest
+    needs: [lint, typecheck, test, security, build]
+    if: github.event_name == 'pull_request' && always()
+    steps:
+      - name: Post CI result comment
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const jobs = {
+              lint:      '${{ needs.lint.result }}',
+              typecheck: '${{ needs.typecheck.result }}',
+              test:      '${{ needs.test.result }}',
+              security:  '${{ needs.security.result }}',
+              build:     '${{ needs.build.result }}',
+            };
+            const icon = (r) => r === 'success' ? '✅' : r === 'skipped' ? '⏭️' : '❌';
+            const rows = Object.entries(jobs)
+              .map(([name, result]) => `| ${icon(result)} | \`${name}\` | ${result} |`)
+              .join('\n');
+            const allPassed = Object.values(jobs).every(r => r === 'success');
+            const body = [
+              `## CI Pipeline Results ${allPassed ? '🎉' : '🚨'}`,
+              '',
+              '| Status | Job | Result |',
+              '|--------|-----|--------|',
+              rows,
+              '',
+              allPassed
+                ? '**All checks passed. Ready for review.**'
+                : '**One or more checks failed. Please review the logs above.**',
+              '',
+              `> Run triggered by @${context.actor} on \`${context.ref}\``,
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
