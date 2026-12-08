@@ -1,0 +1,11 @@
+node_modules
+dist
+build
+.next
+out
+coverage
+.turbo
+*.generated.ts
+pnpm-lock.yaml
+prisma/migrations
+infra/**/*.tf
