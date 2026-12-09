@@ -15,6 +15,12 @@ model Tenant {
   updatedAt DateTime @updatedAt
   users     User[]
   projects  Project[]
+  sprints   Sprint[]
+  labels    Label[]
+  comments  Comment[]
+  attachments Attachment[]
+  milestones Milestone[]
+  notifications Notification[]
   @@map("tenant")
 }
 
@@ -27,6 +33,9 @@ model User {
   tenant    Tenant   @relation(fields: [tenantId], references: [id])
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  projects  Project[]
+  comments  Comment[]
+  notifications Notification[]
   @@index([tenantId])
   // RLS: SET LOCAL app.tenant_id = tenantId;
   @@map("user")
@@ -47,6 +56,8 @@ model Project {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   tasks       Task[]
+  sprints     Sprint[]
+  milestones  Milestone[]
   @@index([tenantId])
   // RLS: SET LOCAL app.tenant_id = tenantId;
   @@map("project")
@@ -68,6 +79,11 @@ model Task {
   project     Project  @relation(fields: [projectId], references: [id])
   tenantId    String   @db.Uuid
   tenant      Tenant   @relation(fields: [tenantId], references: [id])
+  sprintId    String?  @db.Uuid
+  sprint      Sprint?  @relation(fields: [sprintId], references: [id])
+  labels      Label[]  @relation("TaskLabels", references: [id])
+  comments    Comment[]
+  attachments Attachment[]
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   @@index([tenantId])
@@ -88,4 +104,102 @@ enum TaskPriority {
   HIGH
 }
 
-// Additional models up to 1000 would be added here following the same pattern.
+model Sprint {
+  id          String   @id @default(cuid())
+  name        String
+  startDate   DateTime
+  endDate     DateTime
+  status      SprintStatus @default(PLANNED)
+  tenantId    String   @db.Uuid
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
+  projectId   String   @db.Uuid
+  project     Project  @relation(fields: [projectId], references: [id])
+  tasks       Task[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  @@index([tenantId])
+  // RLS: SET LOCAL app.tenant_id = tenantId;
+  @@map("sprint")
+}
+
+enum SprintStatus {
+  PLANNED
+  ACTIVE
+  COMPLETED
+}
+
+model Label {
+  id        String   @id @default(cuid())
+  name      String
+  color     String
+  tenantId  String   @db.Uuid
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  tasks     Task[]   @relation("TaskLabels")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([tenantId])
+  // RLS: SET LOCAL app.tenant_id = tenantId;
+  @@map("label")
+}
+
+model Comment {
+  id        String   @id @default(cuid())
+  content   String
+  authorId  String   @db.Uuid
+  author    User     @relation(fields: [authorId], references: [id])
+  taskId    String   @db.Uuid
+  task      Task     @relation(fields: [taskId], references: [id])
+  tenantId  String   @db.Uuid
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([tenantId])
+  // RLS: SET LOCAL app.tenant_id = tenantId;
+  @@map("comment")
+}
+
+model Attachment {
+  id        String   @id @default(cuid())
+  url       String
+  taskId    String   @db.Uuid
+  task      Task     @relation(fields: [taskId], references: [id])
+  tenantId  String   @db.Uuid
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([tenantId])
+  // RLS: SET LOCAL app.tenant_id = tenantId;
+  @@map("attachment")
+}
+
+model Milestone {
+  id        String   @id @default(cuid())
+  title     String
+  dueDate   DateTime
+  projectId String   @db.Uuid
+  project   Project  @relation(fields: [projectId], references: [id])
+  tenantId  String   @db.Uuid
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([tenantId])
+  // RLS: SET LOCAL app.tenant_id = tenantId;
+  @@map("milestone")
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  message   String
+  read      Boolean  @default(false)
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id])
+  tenantId  String   @db.Uuid
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([tenantId])
+  // RLS: SET LOCAL app.tenant_id = tenantId;
+  @@map("notification")
+}
+
+// End of schema definitions.
