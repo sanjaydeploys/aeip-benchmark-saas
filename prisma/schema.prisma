@@ -1,0 +1,260 @@
+generator client {
+  provider = "prisma-client-js"
+  previewFeatures = ["fullTextSearch"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Base tenant model
+model Tenant {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  // Relations
+  users     User[]
+  projects  Project[]
+  // RLS: SET LOCAL app.tenant_id = 'Tenant.id'
+}
+
+model User {
+  id            String   @id @default(uuid()) @db.Uuid
+  email         String   @unique
+  passwordHash  String
+  tenantId      String   @db.Uuid
+  role          String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  // RLS: SET LOCAL app.tenant_id = 'User.tenantId'
+  @@index([tenantId])
+  @@map("users")
+  tenant        Tenant   @relation(fields: [tenantId], references: [id])
+  sessions      Session[]
+  oauthAccounts OAuthAccount[]
+  apiKeys       ApiKey[]
+  projectMembers ProjectMember[]
+  mfaDevices    MfaDevice[]
+  auditLogs     AuditLog[]
+}
+
+model Session {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM "User" WHERE id = Session.userId)
+  @@index([userId])
+  user       User @relation(fields: [userId], references: [id])
+}
+
+model MfaDevice {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  type       String
+  secret     String
+  createdAt  DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM "User" WHERE id = MfaDevice.userId)
+  @@index([userId])
+  user       User @relation(fields: [userId], references: [id])
+}
+
+model OAuthAccount {
+  id            String @id @default(uuid()) @db.Uuid
+  userId        String @db.Uuid
+  provider      String
+  providerAccountId String
+  refreshToken  String?
+  accessToken   String?
+  expiresAt     Int?
+  createdAt     DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM "User" WHERE id = OAuthAccount.userId)
+  @@index([userId])
+  user User @relation(fields: [userId], references: [id])
+}
+
+model ApiKey {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  keyHash    String
+  expiresAt  DateTime?
+  createdAt  DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM "User" WHERE id = ApiKey.userId)
+  @@index([userId])
+  user User @relation(fields: [userId], references: [id])
+}
+
+model Project {
+  id          String   @id @default(uuid()) @db.Uuid
+  tenantId    String   @db.Uuid
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  // RLS: SET LOCAL app.tenant_id = 'Project.tenantId'
+  @@index([tenantId])
+  tenant      Tenant @relation(fields: [tenantId], references: [id])
+  members     ProjectMember[]
+  tasks       Task[]
+  sprints     Sprint[]
+  labels      Label[]
+}
+
+model ProjectMember {
+  id        String @id @default(uuid()) @db.Uuid
+  projectId String @db.Uuid
+  userId    String @db.Uuid
+  role      String
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM Project WHERE id = ProjectMember.projectId)
+  @@index([projectId, userId])
+  project Project @relation(fields: [projectId], references: [id])
+  user    User    @relation(fields: [userId], references: [id])
+}
+
+model Task {
+  id          String   @id @default(uuid()) @db.Uuid
+  projectId   String   @db.Uuid
+  title       String
+  description String?
+  status      String
+  priority    Int
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM Project WHERE id = Task.projectId)
+  @@index([projectId])
+  project Project @relation(fields: [projectId], references: [id])
+  assignees TaskAssignee[]
+  labels   TaskLabel[]
+  comments Comment[]
+  attachments Attachment[]
+}
+
+model TaskAssignee {
+  id     String @id @default(uuid()) @db.Uuid
+  taskId String @db.Uuid
+  userId String @db.Uuid
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM Task WHERE id = TaskAssignee.taskId)
+  @@index([taskId, userId])
+  task Task @relation(fields: [taskId], references: [id])
+  user User @relation(fields: [userId], references: [id])
+}
+
+model Sprint {
+  id        String   @id @default(uuid()) @db.Uuid
+  projectId String   @db.Uuid
+  name      String
+  startDate DateTime
+  endDate   DateTime
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM Project WHERE id = Sprint.projectId)
+  @@index([projectId])
+  project Project @relation(fields: [projectId], references: [id])
+}
+
+model Label {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  name      String
+  color     String
+  // RLS: SET LOCAL app.tenant_id = 'Label.tenantId'
+  @@index([tenantId])
+  tenant    Tenant @relation(fields: [tenantId], references: [id])
+  tasks     TaskLabel[]
+}
+
+model TaskLabel {
+  id      String @id @default(uuid()) @db.Uuid
+  taskId  String @db.Uuid
+  labelId String @db.Uuid
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM Label WHERE id = TaskLabel.labelId)
+  @@index([taskId, labelId])
+  task  Task  @relation(fields: [taskId], references: [id])
+  label Label @relation(fields: [labelId], references: [id])
+}
+
+model Comment {
+  id        String   @id @default(uuid()) @db.Uuid
+  taskId    String   @db.Uuid
+  authorId  String   @db.Uuid
+  content   String
+  createdAt DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM Task WHERE id = Comment.taskId)
+  @@index([taskId, authorId])
+  task   Task @relation(fields: [taskId], references: [id])
+  author User @relation(fields: [authorId], references: [id])
+}
+
+model Attachment {
+  id        String   @id @default(uuid()) @db.Uuid
+  taskId    String   @db.Uuid
+  url       String
+  filename  String
+  createdAt DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM Task WHERE id = Attachment.taskId)
+  @@index([taskId])
+  task Task @relation(fields: [taskId], references: [id])
+}
+
+model Notification {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  type      String
+  payload   Json
+  read      Boolean @default(false)
+  createdAt DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = (SELECT tenantId FROM "User" WHERE id = Notification.userId)
+  @@index([userId])
+  user User @relation(fields: [userId], references: [id])
+}
+
+model AuditLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  userId    String?  @db.Uuid
+  action    String
+  entity    String
+  entityId  String?
+  timestamp DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = 'AuditLog.tenantId'
+  @@index([tenantId])
+  user User? @relation(fields: [userId], references: [id])
+}
+
+model Webhook {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  url       String
+  secret    String?
+  enabled   Boolean @default(true)
+  createdAt DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = 'Webhook.tenantId'
+  @@index([tenantId])
+}
+
+model Integration {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  type      String
+  config    Json
+  enabled   Boolean @default(true)
+  createdAt DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = 'Integration.tenantId'
+  @@index([tenantId])
+}
+
+model InviteToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  email     String
+  tokenHash String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  // RLS: SET LOCAL app.tenant_id = 'InviteToken.tenantId'
+  @@index([tenantId, email])
+}
+
+model SeedData {
+  // Helper model for seeding, not exposed via API
+  dummy String @default("seed")
+}
