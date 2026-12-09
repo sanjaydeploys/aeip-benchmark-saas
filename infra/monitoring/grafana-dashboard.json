@@ -1,0 +1,11 @@
+// infra/monitoring/grafana-dashboard.json
+{
+  "dashboard": {
+    "id": null,
+    "title": "API Overview",
+    "panels": [],
+    "schemaVersion": 30,
+    "version": 1
+  },
+  "overwrite": true
+}
